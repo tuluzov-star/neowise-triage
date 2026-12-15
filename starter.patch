@@ -1,0 +1,141 @@
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..490484d
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,29 @@
++# Тестовое Neowise. AI-помощник для входящих заявок
++
++Ориентир — 45–60 минут. Менеджер вводит текст заявки, получает тему и черновик ответа. Он читает результат и сам решает, что отправить клиенту.
++
++## Запуск
++
++В репозитории есть сервер, HTML-страница и имитатор модели. Нужен Node.js 20 или новее. Зависимостей и ключей нет.
++
++```sh
++node server.mjs
++```
++
++Откройте http://127.0.0.1:3000. Порт можно задать через переменную `PORT`.
++
++## Что изменить
++
++1. Доработайте `POST /api/triage`. Принимайте JSON с полем `text`, содержащим непустую строку. При пустом, отсутствующем, нестроковом вводе или битом JSON верните HTTP 400 и `{"status":"invalid_input"}`.
++2. При корректном ответе модели верните HTTP 200 и `{"status":"ready","topic":"…","draft":"…"}`. Допустимые темы — `delivery`, `pricing`, `other`. Черновик должен быть непустой строкой. При таймауте, ошибке модели или неподходящем ответе верните HTTP 200 и `{"status":"manual_review","topic":null,"draft":null}`. Ограничьте ожидание модели 300 мс. Оставьте поведение выданного имитатора прежним.
++3. Покажите на странице тему и черновик при успехе. Для `manual_review` покажите понятное сообщение менеджеру и очистите предыдущий черновик. Добавьте хотя бы один исполнимый тест для поведения при сбое и инструкцию его запуска.
++
++Для локальной проверки имитатор принимает любой обычный текст. Метки `[timeout]`, `[error]`, `[bad-json]`, `[bad-topic]`, `[empty-draft]` включают отдельные сценарии сбоя.
++
++## Что прислать в бота
++
++- Ссылку на pull request и SHA проверяемого коммита. Можно использовать свой учебный репозиторий. Сохраните начальный код первым коммитом, затем откройте PR из отдельной ветки.
++- Короткую инструкцию запуска и прогона теста. В описании PR ответьте, где проверяется результат AI, что происходит при сбое, какой AI вы использовали и что проверили самостоятельно. Если работали без AI, укажите это.
++- Одну фразу о том, какую пользу задача даёт менеджеру и как её можно измерить.
++
++После сдачи бот может задать один-два коротких вопроса по вашему коду. Используйте учебные данные. Если не уложились по времени, отметьте незавершённые части в PR.
+diff --git a/index.html b/index.html
+new file mode 100644
+index 0000000..cac1f12
+--- /dev/null
++++ b/index.html
+@@ -0,0 +1,36 @@
++<!doctype html>
++<html lang="ru">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Входящие заявки</title>
++  <style>
++    body { max-width: 40rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.5 system-ui, sans-serif; }
++    textarea { box-sizing: border-box; display: block; width: 100%; margin: .5rem 0; padding: .5rem; font: inherit; }
++    button { padding: .4rem .8rem; font: inherit; }
++    pre { white-space: pre-wrap; }
++  </style>
++</head>
++<body>
++  <h1>Входящие заявки</h1>
++  <form>
++    <label for="message">Текст заявки</label>
++    <textarea id="message" rows="4"></textarea>
++    <button type="submit">Разобрать заявку</button>
++  </form>
++  <pre id="result" aria-live="polite"></pre>
++  <script type="module">
++    const form = document.querySelector("form");
++    const result = document.querySelector("#result");
++    form.addEventListener("submit", async (event) => {
++      event.preventDefault();
++      const reply = await fetch("/api/triage", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ text: document.querySelector("#message").value }),
++      });
++      result.textContent = JSON.stringify(await reply.json(), null, 2);
++    });
++  </script>
++</body>
++</html>
+diff --git a/mock-ai.mjs b/mock-ai.mjs
+new file mode 100644
+index 0000000..f52321a
+--- /dev/null
++++ b/mock-ai.mjs
+@@ -0,0 +1,18 @@
++import { setTimeout as delay } from "node:timers/promises";
++
++export async function classify(text, { signal } = {}) {
++  const lower = text.toLowerCase();
++  if (lower.includes("[timeout]")) await delay(1_200, undefined, { signal });
++  if (lower.includes("[error]")) throw new Error("Mock provider unavailable");
++  if (lower.includes("[bad-json]")) return "model output is not JSON";
++
++  let topic = "other";
++  if (lower.includes("достав")) topic = "delivery";
++  if (lower.includes("цен") || lower.includes("стоим")) topic = "pricing";
++  if (lower.includes("[bad-topic]")) topic = "refund";
++
++  return JSON.stringify({
++    topic,
++    draft: lower.includes("[empty-draft]") ? "  " : "Спасибо за обращение. Уточним детали заявки.",
++  });
++}
+diff --git a/server.mjs b/server.mjs
+new file mode 100644
+index 0000000..3c1333a
+--- /dev/null
++++ b/server.mjs
+@@ -0,0 +1,34 @@
++import { createServer } from "node:http";
++import { readFile } from "node:fs/promises";
++import { classify } from "./mock-ai.mjs";
++
++const html = await readFile(new URL("./index.html", import.meta.url));
++
++function json(response, status, body) {
++  response.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
++  response.end(JSON.stringify(body));
++}
++
++async function handleTriage(request, response) {
++  const chunks = [];
++  for await (const chunk of request) chunks.push(chunk);
++  const { text } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
++  const result = JSON.parse(await classify(text));
++  return json(response, 200, { status: "ready", ...result });
++}
++
++createServer(async (request, response) => {
++  if (request.method === "GET" && request.url === "/") {
++    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
++    response.end(html);
++    return;
++  }
++  if (request.method !== "POST" || request.url !== "/api/triage") {
++    return json(response, 404, { status: "not_found" });
++  }
++  try {
++    await handleTriage(request, response);
++  } catch {
++    json(response, 500, { status: "server_error" });
++  }
++}).listen(Number(process.env.PORT || 3000), "127.0.0.1");
